@@ -1,0 +1,19 @@
+# Generated build and test output
+/dist/
+/build/
+/artifacts/
+/offline_test.json
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local tooling and secrets
+*.zip
+*.log
+.env
+.env.*
+*.pem
+*.pfx
+*.p12
+*.key

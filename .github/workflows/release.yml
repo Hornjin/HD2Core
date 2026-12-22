@@ -1,0 +1,177 @@
+name: Signed release
+
+# A pushed v* tag starts a reviewed build. Signing is a separate job that
+# requires manual approval; this workflow does not publish the unsigned DLL.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signed-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build reviewed tag on GitHub-hosted Windows
+    runs-on: windows-2022
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out full history at the tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require tag on protected main branch
+        shell: pwsh
+        run: |
+          git rev-parse --verify origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'origin/main is unavailable' }
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tag must point to a commit on main' }
+
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "Release tag must look like vMAJOR.MINOR.PATCH; got: $env:GITHUB_REF_NAME"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # actions/setup-python v5
+        with:
+          python-version: '3.12'
+
+      - name: Download and verify Zig 0.14.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '0.14.1'
+          $expected = '554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c'
+          $archive = Join-Path $env:RUNNER_TEMP 'zig-0.14.1.zip'
+          $dest = Join-Path $env:RUNNER_TEMP "zig-$version"
+          $url = "https://ziglang.org/download/$version/zig-x86_64-windows-$version.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "Zig archive SHA-256 mismatch: expected $expected, got $actual"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+          $zig = Join-Path $dest "zig-x86_64-windows-$version\zig.exe"
+          if (-not (Test-Path -LiteralPath $zig -PathType Leaf)) {
+            throw "zig.exe was not found after extraction"
+          }
+          "ZIG_EXE=$zig" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install isolated test runtime
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+
+      - name: Build unsigned hd2core.dll
+        shell: pwsh
+        run: ./scripts/build.ps1 -Version '${{ steps.version.outputs.version }}' -Zig "$env:ZIG_EXE"
+
+      - name: Run stock Lua 5.1 validation
+        run: python tests/offline_test.py --dll dist/hd2core.dll --report offline_test.json
+
+      - name: Upload the single unsigned DLL for SignPath
+        id: upload-unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: hd2core-${{ github.ref_name }}-unsigned
+          path: dist/hd2core.dll
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload non-signed test evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: hd2core-${{ github.ref_name }}-build-evidence
+          path: offline_test.json
+          if-no-files-found: error
+          retention-days: 14
+
+  sign:
+    name: Sign exact build after manual approval
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 30
+    environment: signpath-release
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Submit SignPath request and retrieve signed artifact
+        id: signpath
+        uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # main as of 2026-12-22
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Record signing request
+        shell: pwsh
+        run: |
+          "Signing request: ${{ steps.signpath.outputs.signing-request-web-url }}" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Preserve signed output for publishing
+        id: upload-signed
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: hd2core-${{ github.ref_name }}-signed
+          path: signed/hd2core.dll
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish only the signed release
+    needs: [build, sign]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download signed artifact from this workflow run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact v4
+        with:
+          name: hd2core-${{ github.ref_name }}-signed
+          path: release
+
+      - name: Verify signature before publishing
+        shell: pwsh
+        run: |
+          $dll = Join-Path 'release' 'hd2core.dll'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Signed hd2core.dll is missing' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $dll
+          $sig | Format-List Status,StatusMessage,SignerCertificate,TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') { throw "Authenticode validation failed: $($sig.Status)" }
+
+      - name: Create SHA-256 checksum
+        shell: pwsh
+        run: |
+          $dll = Join-Path 'release' 'hd2core.dll'
+          $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  hd2core.dll" | Set-Content -LiteralPath 'release\hd2core.dll.sha256' -Encoding ascii
+          Get-Content -LiteralPath 'release\hd2core.dll.sha256'
+
+      - name: Publish GitHub Release with signed binary and checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$env:GITHUB_REF_NAME" "release\hd2core.dll" "release\hd2core.dll.sha256" --title "HD2Core $env:GITHUB_REF_NAME" --generate-notes --verify-tag
