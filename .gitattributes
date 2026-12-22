@@ -1,0 +1,7 @@
+# Keep source, scripts, and documentation byte-stable across Windows checkouts.
+* text=auto eol=lf
+
+# Built artifacts are never committed, but keep binary handling explicit.
+*.dll binary
+*.exe binary
+*.zip binary
