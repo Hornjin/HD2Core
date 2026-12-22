@@ -1,0 +1,6 @@
+# Every change needs review by a maintainer or the independent reviewer.
+* @Hornjin @Victiyd
+
+# Signing, build, and release automation must be reviewed by a code owner.
+/.github/ @Hornjin @Victiyd
+/.github/workflows/ @Hornjin @Victiyd
